@@ -25,6 +25,7 @@ class KVQDQSettings:
     v_recipe: FP4Recipe
     diagnostic_copy: bool = False
     diagnostic_trace: bool = False
+    kv_rotation: str = "none"
 
 
 def parse_kv_qdq(value: dict | None) -> KVQDQSettings | None:
@@ -38,10 +39,11 @@ def parse_kv_qdq(value: dict | None) -> KVQDQSettings | None:
         "diagnostic_copy",
         "diagnostic_trace",
         "mx4_scale_selection",
+        "kv_rotation",
     }
     if not isinstance(value, dict) or set(value) - keys or not {"format", "target"} <= set(value):
         raise ValueError(
-            "kv_fp4_qdq requires format/target; optional outer scales, diagnostics, or mx4_scale_selection"
+            "kv_fp4_qdq requires format/target; optional outer scales, diagnostics, mx4_scale_selection, or kv_rotation"
         )
     if value["target"] not in ("off", "k", "v", "kv"):
         raise ValueError("kv_fp4_qdq.target must be off/k/v/kv")
@@ -58,6 +60,11 @@ def parse_kv_qdq(value: dict | None) -> KVQDQSettings | None:
         raise ValueError("mx4_scale_selection must be ceil/mse/floor and is only valid for mx4")
     if selection != "ceil" and (value["target"] != "kv" or diagnostic_copy or diagnostic_trace):
         raise ValueError(f"MX4 {selection} scale selection requires K+V QDQ without copy/trace diagnostics")
+    rotation = value.get("kv_rotation", "none")
+    if rotation not in ("none", "hadamard") or ("kv_rotation" in value and value["format"] != "mx4"):
+        raise ValueError("kv_rotation must be none/hadamard and is only valid for mx4")
+    if rotation == "hadamard" and (value["target"] != "kv" or diagnostic_copy or diagnostic_trace):
+        raise ValueError("KV Hadamard rotation requires MX4 K+V QDQ without copy/trace diagnostics")
     for name, group, scale in FORMATS:
         if value["format"] == name:
             return KVQDQSettings(
@@ -67,6 +74,7 @@ def parse_kv_qdq(value: dict | None) -> KVQDQSettings | None:
                 FP4Recipe(group, scale, value.get("v_outer_scale"), scale_selection=selection),
                 diagnostic_copy=diagnostic_copy,
                 diagnostic_trace=diagnostic_trace,
+                kv_rotation=rotation,
             )
     raise ValueError("Unknown kv_fp4_qdq format")
 

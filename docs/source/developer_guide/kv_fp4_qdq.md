@@ -71,6 +71,29 @@ scale-jump counterexample, changed inputs, non-contiguous views and the
 component check, not full model graph or long-context acceptance. CPU/mock
 tests alone do not establish NPU correctness.
 
+### Signed Hadamard KV rotation (`kv_rotation="hadamard"`)
+
+Opt in to orthogonal signed Walsh-Hadamard rotation on top of MX4 K+V QDQ with:
+
+```text
+--additional-config '{"kv_fp4_qdq":{"format":"mx4","target":"kv","mx4_scale_selection":"floor","kv_rotation":"hadamard"}}'
+```
+
+During eager warmup (rejected inside capture), each layer builds and copies an
+immutable FP32 signed Hadamard pair `(H, H^T)` of shape `[head_size, head_size]`
+(deterministic seed `0`, requiring a positive power-of-two `head_size`) onto the
+model device. On every K/V write, `_qdq_tiled` computes `qdq_fp4(x @ H) @ H^T` in
+FP32 and casts back to BF16 before writing the cache and returning to direct
+prefill. Because `H` is orthogonal, `(Q @ H) @ QDQ(K @ H)^T = Q @ (QDQ(K @ H) @ H^T)^T`
+and `(P @ QDQ(V @ H)) @ H^T = P @ (QDQ(V @ H) @ H^T)`, so all downstream BF16
+attention consumers remain unchanged while spreading channel outliers across the
+32-element MX4 groups. The focused synthetic device check is:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python3 tests/e2e/pull_request/one_card/test_kv_fp4_codec.py \
+  KVFP4DeviceTests.test_mx4_hadamard_opaque_compile_replay
+```
+
 ### Weight-free numerical study before model evaluation
 
 Run from this source checkout, using the existing PyTorch environment:

@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/quantization/kv_fp4.py"
 spec = importlib.util.spec_from_file_location("kv_fp4_reference", SOURCE)
@@ -95,6 +96,99 @@ class KVFP4Tests(unittest.TestCase):
         packed = codec.pack_fp4(tiny, recipe)
         self.assertEqual(packed.scales.tolist(), [[1]])
         torch.testing.assert_close(codec.unpack_fp4(packed, tiny.dtype), tiny, rtol=0, atol=0)
+
+    def test_build_signed_hadamard_is_orthogonal_deterministic_and_validated(self):
+        saved_rng_state = torch.get_rng_state()
+        for dim in (32, 128):
+            h1, ht1 = codec.build_signed_hadamard(dim)
+            h2, ht2 = codec.build_signed_hadamard(dim)
+            self.assertEqual(h1.dtype, torch.float32)
+            self.assertEqual(h1.shape, (dim, dim))
+            self.assertTrue(h1.is_contiguous() and ht1.is_contiguous())
+            torch.testing.assert_close(h1, h2, rtol=0, atol=0)
+            torch.testing.assert_close(ht1, ht2, rtol=0, atol=0)
+            torch.testing.assert_close(ht1, h1.T, rtol=0, atol=0)
+            eye = torch.eye(dim, dtype=torch.float32)
+            torch.testing.assert_close(h1 @ ht1, eye, atol=1e-5, rtol=0)
+            torch.testing.assert_close(ht1 @ h1, eye, atol=1e-5, rtol=0)
+        torch.testing.assert_close(torch.get_rng_state(), saved_rng_state, rtol=0, atol=0)
+        for bad in (0, -32, 24, 96, 128.0, True):
+            with self.assertRaisesRegex(ValueError, "power-of-two"):
+                codec.build_signed_hadamard(bad)
+
+    def test_qdq_fp4_hadamard_matches_manual_reduces_outlier_error_and_uses_tensor_shifts(self):
+        class TensorBitShiftOnly(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self.rshifts = 0
+                self.lshifts = 0
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                name = str(func)
+                if "right_shift" in name or "rshift" in name:
+                    if not isinstance(args[1], torch.Tensor):
+                        raise AssertionError("scalar right shift reached Hadamard QDQ")
+                    self.rshifts += 1
+                elif "left_shift" in name or "lshift" in name:
+                    if isinstance(args[1], torch.Tensor):
+                        self.lshifts += 1
+                    elif args[1] != 3:  # _codes uses << 3 for the FP4 sign bit
+                        raise AssertionError(f"scalar left shift ({args[1]}) reached Hadamard QDQ")
+                return func(*args, **(kwargs or {}))
+
+        recipe = codec.FP4Recipe(32, "e8m0", scale_selection="floor")
+        shift = torch.tensor([23], dtype=torch.int32)
+        hadamard = codec.build_signed_hadamard(128)
+        h, h_t = hadamard
+
+        generator = torch.Generator().manual_seed(20261201)
+        x = (torch.randn(16, 128, generator=generator) + 1.5).bfloat16()
+        x[:, 0] *= 10.0
+        x[:, 64] *= 10.0
+
+        with TensorBitShiftOnly() as dispatch:
+            actual = codec.qdq_fp4_hadamard(x, recipe, hadamard, exponent_shift=shift)
+        self.assertGreater(dispatch.rshifts, 0)
+        self.assertGreater(dispatch.lshifts, 0)
+
+        manual = ((codec.qdq_fp4(x.float() @ h, recipe, exponent_shift=shift)) @ h_t).to(x.dtype)
+        torch.testing.assert_close(actual, manual, rtol=0, atol=0)
+
+        unrotated = codec.qdq_fp4(x, recipe, exponent_shift=shift)
+        rot_mse = (actual.float() - x.float()).square().mean().item()
+        raw_mse = (unrotated.float() - x.float()).square().mean().item()
+        self.assertLess(rot_mse, raw_mse * 0.5)
+
+        zero = torch.zeros((2, 128), dtype=torch.bfloat16)
+        torch.testing.assert_close(
+            codec.qdq_fp4_hadamard(zero, recipe, hadamard, exponent_shift=shift), zero, rtol=0, atol=0
+        )
+
+        invalid = torch.ones((2, 128), dtype=torch.bfloat16)
+        invalid[0, 0] = float("nan")
+        poisoned = codec.qdq_fp4_hadamard(invalid, recipe, hadamard, exponent_shift=shift)
+        self.assertTrue(torch.isnan(poisoned[0]).all())
+        self.assertTrue(torch.isfinite(poisoned[1]).all())
+
+        compiled = torch.compile(
+            lambda t: codec.qdq_fp4_hadamard(t, recipe, hadamard, exponent_shift=shift),
+            backend="eager",
+            fullgraph=True,
+            dynamic=True,
+        )
+        self.addCleanup(torch._dynamo.reset)
+        for rows in (1, 5):
+            for factor in (0.0, 1.0, -0.7):
+                inp = (x[:rows].float() * factor).bfloat16()
+                torch.testing.assert_close(
+                    compiled(inp),
+                    codec.qdq_fp4_hadamard(inp, recipe, hadamard, exponent_shift=shift),
+                    rtol=0,
+                    atol=0,
+                )
+        for bad in (h, (h.bfloat16(), h_t), (h[:64, :64], h_t[:64, :64]), (h, h_t.to(device="meta"))):
+            with self.assertRaises(ValueError):
+                codec.qdq_fp4_hadamard(x, recipe, bad)
 
     def test_mx4_mse_keeps_both_sides_low_precision_without_scale_jump_zeroing(self):
         # One outlier crosses the ceil boundary; all other elements are unchanged.

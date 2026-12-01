@@ -22,6 +22,7 @@ FP4_MAX = 6.0
 FP32_MIN_NORMAL = 2.0**-126
 FP32_EXPONENT_SHIFT = 23
 FP4_MAX_EXPONENT = 2
+HADAMARD_SIGN_SEED = 0
 FP8_MIN = 2.0**-9
 FP8_MAX = 448.0
 # midpoint, upper code, upper code has even least-significant bit
@@ -124,13 +125,14 @@ def _e4m3_round(value: torch.Tensor) -> torch.Tensor:
     return (torch.round(value / step) * step).clamp(max=FP8_MAX)
 
 
-def _e8m0_scale_values(exponent: torch.Tensor) -> torch.Tensor:
+def _e8m0_scale_values(exponent: torch.Tensor, exponent_shift=None) -> torch.Tensor:
     # This reference accepts biased exponents [1, 254]: positive normal FP32
     # powers of two have exactly these exponent bits and a zero mantissa.
     # Avoid exp2 approximations (including values just below a power of two,
     # whose stored exponent would be one too small). The shift owns new storage;
     # its equal-width dtype view keeps it alive and is recomputed on replay.
-    return (exponent.to(torch.int32) << 23).view(torch.float32)
+    shift = FP32_EXPONENT_SHIFT if exponent_shift is None else exponent_shift
+    return (exponent.to(torch.int32) << shift).view(torch.float32)
 
 
 def _scale_storage(scale: torch.Tensor, recipe: FP4Recipe) -> torch.Tensor:
@@ -207,8 +209,8 @@ def _quantize_groups(x: torch.Tensor, recipe: FP4Recipe, observer=None, exponent
         if recipe.scale_selection == "mse":
             ceil_exponent = exponent.clamp(1, 254)
             lower_exponent = (ceil_exponent - 1).clamp(min=1)
-            ceil_scale = _e8m0_scale_values(ceil_exponent)
-            lower_scale = _e8m0_scale_values(lower_exponent)
+            ceil_scale = _e8m0_scale_values(ceil_exponent, exponent_shift=exponent_shift)
+            lower_scale = _e8m0_scale_values(lower_exponent, exponent_shift=exponent_shift)
             # Do not change the E2M1 codebook, group axis, or storage format.
             # Select independently for each new K/V group, never past cache.
             use_lower = _mx4_candidate_error(blocks, lower_scale, amax, x.dtype) < _mx4_candidate_error(
@@ -219,7 +221,7 @@ def _quantize_groups(x: torch.Tensor, recipe: FP4Recipe, observer=None, exponent
             observer("raw_scale", raw)
             observer("scale_bits", bits)
             observer("exponent", exponent)
-        scale = _e8m0_scale_values(exponent.clamp(1, 254))
+        scale = _e8m0_scale_values(exponent.clamp(1, 254), exponent_shift=exponent_shift)
         if observer is not None:
             observer("e8_scale", scale)
     scale = torch.where(amax == 0, 1.0, scale)
@@ -231,6 +233,21 @@ def _quantize_groups(x: torch.Tensor, recipe: FP4Recipe, observer=None, exponent
     if observer is not None:
         observer("code", code)
     return code, scale
+
+
+def build_signed_hadamard(head_dim: int, seed: int = HADAMARD_SIGN_SEED) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build deterministic orthogonal signed Walsh-Hadamard transform pair (H, H^T) on CPU."""
+    if type(head_dim) is not int or head_dim <= 0 or (head_dim & (head_dim - 1)) != 0:
+        raise ValueError("Hadamard rotation requires a positive power-of-two head_dim")
+    w = torch.ones((1, 1), dtype=torch.float32)
+    while w.shape[0] < head_dim:
+        w = torch.cat((torch.cat((w, w), dim=1), torch.cat((w, -w), dim=1)), dim=0)
+    w = w / math.sqrt(head_dim)
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    signs = torch.where(torch.randint(0, 2, (head_dim,), generator=generator) == 0, -1.0, 1.0)
+    h = (signs[:, None] * w).contiguous()
+    h_t = h.transpose(0, 1).contiguous()
+    return h, h_t
 
 
 def qdq_fp4(x: torch.Tensor, recipe: FP4Recipe, observer=None, *, exponent_shift=None) -> torch.Tensor:
@@ -247,6 +264,33 @@ def qdq_fp4(x: torch.Tensor, recipe: FP4Recipe, observer=None, *, exponent_shift
     if observer is not None:
         observer("dq_fp32", result)
     return result.to(x.dtype)
+
+
+def qdq_fp4_hadamard(
+    x: torch.Tensor,
+    recipe: FP4Recipe,
+    hadamard: tuple[torch.Tensor, torch.Tensor],
+    observer=None,
+    *,
+    exponent_shift=None,
+) -> torch.Tensor:
+    """Apply orthogonal signed Hadamard rotation before FP4 QDQ and rotate back."""
+    _check_shape(x)
+    if not isinstance(hadamard, tuple) or len(hadamard) != 2:
+        raise ValueError("hadamard must be a (H, H_T) tensor pair")
+    h, h_t = hadamard
+    expected_shape = (x.shape[-1], x.shape[-1])
+    for mat in (h, h_t):
+        if (
+            not isinstance(mat, torch.Tensor)
+            or mat.dtype != torch.float32
+            or mat.shape != expected_shape
+            or mat.device != x.device
+        ):
+            raise ValueError("Hadamard matrices must be float32 [head_dim, head_dim] tensors on the input device")
+    rotated = torch.matmul(x.float(), h)
+    quantized = qdq_fp4(rotated, recipe, observer=observer, exponent_shift=exponent_shift)
+    return torch.matmul(quantized, h_t).to(x.dtype)
 
 
 def pack_fp4(x: torch.Tensor, recipe: FP4Recipe) -> PackedFP4:

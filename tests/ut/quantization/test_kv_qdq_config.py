@@ -137,6 +137,29 @@ class KVQDQConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "diagnostic_trace"):
                 config.parse_kv_qdq({**base, **overrides, "diagnostic_trace": True})
 
+    def test_kv_rotation_is_opt_in_and_requires_mx4_kv(self):
+        base = {"format": "mx4", "target": "kv"}
+        self.assertEqual(config.parse_kv_qdq(base).kv_rotation, "none")
+        for selection in ("ceil", "floor", "mse"):
+            cfg = config.parse_kv_qdq({**base, "mx4_scale_selection": selection, "kv_rotation": "hadamard"})
+            self.assertEqual(cfg.kv_rotation, "hadamard")
+            self.assertEqual(cfg.k_recipe.scale_selection, selection)
+        for override in (
+            {"format": "g32-b"},
+            {"target": "k"},
+            {"target": "v"},
+            {"target": "off"},
+            {"diagnostic_copy": True},
+            {"diagnostic_trace": True},
+            {"kv_rotation": "unknown"},
+            {"kv_rotation": None},
+            {"kv_rotation": 1},
+        ):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                config.parse_kv_qdq({**base, "kv_rotation": "hadamard", **override})
+        with self.assertRaises(ValueError):
+            config.parse_kv_qdq({"format": "g32-b", "target": "kv", "kv_rotation": "none"})
+
 
 if __name__ == "__main__":
     unittest.main()

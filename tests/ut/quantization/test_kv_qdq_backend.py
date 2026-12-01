@@ -53,7 +53,14 @@ class CacheWriterParent:
         kv_cache[1].copy_(value)
 
 
-def load_backend(target="kv", name="g16-b", diagnostic_copy=False, diagnostic_trace=False, scale_selection=None):
+def load_backend(
+    target="kv",
+    name="g16-b",
+    diagnostic_copy=False,
+    diagnostic_trace=False,
+    scale_selection=None,
+    kv_rotation=None,
+):
     runtime = NS(
         model_config=NS(dtype=torch.bfloat16, hf_config=NS(model_type="qwen3_moe")),
         cache_config=NS(cache_dtype="bfloat16", enable_prefix_caching=False),
@@ -72,6 +79,8 @@ def load_backend(target="kv", name="g16-b", diagnostic_copy=False, diagnostic_tr
     )
     if scale_selection is not None:
         runtime.additional_config["kv_fp4_qdq"]["mx4_scale_selection"] = scale_selection
+    if kv_rotation is not None:
+        runtime.additional_config["kv_fp4_qdq"]["kv_rotation"] = kv_rotation
     if diagnostic_copy:
         runtime.additional_config["kv_fp4_qdq"]["diagnostic_copy"] = diagnostic_copy
     if diagnostic_trace:
@@ -166,6 +175,74 @@ class KVQDQBackendTests(unittest.TestCase):
                 self.assertEqual(backend._mx4_shift.data_ptr(), address)
             with self.assertRaisesRegex(AssertionError, "scalar right shift"), TensorShiftOnly():
                 codec.qdq_fp4(key, recipe)  # negative control for the reference path
+
+    def test_hadamard_mx4_validates_head_size_and_reuses_persistent_buffers(self):
+        class TensorShiftOnly(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self.rshifts = 0
+                self.lshifts = 0
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                name = str(func)
+                if "right_shift" in name or "rshift" in name:
+                    if not isinstance(args[1], torch.Tensor):
+                        raise AssertionError("scalar right shift reached Hadamard backend")
+                    self.rshifts += 1
+                elif "left_shift" in name or "lshift" in name:
+                    if isinstance(args[1], torch.Tensor):
+                        self.lshifts += 1
+                    elif args[1] != 3:  # _codes uses << 3 for the FP4 sign bit
+                        raise AssertionError(f"scalar left shift ({args[1]}) reached Hadamard backend")
+                return func(*args, **(kwargs or {}))
+
+        module = load_backend(name="mx4", scale_selection="floor", kv_rotation="hadamard")
+        with self.assertRaisesRegex(ValueError, "power-of-two"):
+            module.AscendKVFP4QDQImpl(8, 96, 0.1, 4, None, None, "bfloat16", None, "decoder", None)
+        backend = module.AscendKVFP4QDQImpl(8, 128, 0.1, 4, None, None, "bfloat16", None, "decoder", None)
+        capturing = [True]
+        key = torch.randn(1, 4, 128).bfloat16()
+        value = torch.randn(1, 4, 128).bfloat16()
+        recipe = codec.FP4Recipe(32, "e8m0", scale_selection="floor")
+        hadamard = codec.build_signed_hadamard(128)
+        with (
+            torch.inference_mode(),
+            patch.object(torch, "npu", NS(is_current_stream_capturing=lambda: capturing[0]), create=True),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "eager initialization"):
+                backend._transform_kv(key, value)
+            capturing[0] = False
+            backend._transform_kv(key, value)
+            h_dev, ht_dev = backend._hadamard
+            shift = backend._mx4_shift
+            ptrs = (h_dev.data_ptr(), ht_dev.data_ptr(), shift.data_ptr())
+            for tokens in (1, 300):
+                cur_k = (key.repeat(tokens, 1, 1).float() * 2.3).bfloat16()
+                cur_v = (value.repeat(tokens, 1, 1).float() * -1.7).bfloat16()
+                before_k, before_v = cur_k.clone(), cur_v.clone()
+                expected_k = codec.qdq_fp4_hadamard(cur_k, recipe, hadamard)
+                expected_v = codec.qdq_fp4_hadamard(cur_v, recipe, hadamard)
+                query = torch.zeros(tokens, 8, 128, dtype=torch.bfloat16)
+                cache = [torch.zeros_like(cur_k), torch.zeros_like(cur_v)]
+                capturing[0] = True
+                with (
+                    TensorShiftOnly() as dispatch,
+                    patch.object(torch, "tensor", side_effect=AssertionError("capture allocated constant")),
+                ):
+                    out_q, out_k, out_v, _ = backend.reshape_and_cache(query, cur_k, cur_v, cache, NS(), query.clone())
+                self.assertGreater(dispatch.rshifts, 0)
+                self.assertGreater(dispatch.lshifts, 0)
+                self.assertIs(out_q, query)
+                torch.testing.assert_close(out_k, expected_k, rtol=0, atol=0)
+                torch.testing.assert_close(out_v, expected_v, rtol=0, atol=0)
+                torch.testing.assert_close(cache[0], expected_k, rtol=0, atol=0)
+                torch.testing.assert_close(cache[1], expected_v, rtol=0, atol=0)
+                torch.testing.assert_close(cur_k, before_k, rtol=0, atol=0)
+                torch.testing.assert_close(cur_v, before_v, rtol=0, atol=0)
+                self.assertEqual(
+                    (backend._hadamard[0].data_ptr(), backend._hadamard[1].data_ptr(), backend._mx4_shift.data_ptr()),
+                    ptrs,
+                )
 
     def test_trace_is_preallocated_in_warmup_and_only_records_during_capture(self):
         trace_spec = importlib.util.spec_from_file_location(

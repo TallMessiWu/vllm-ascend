@@ -263,6 +263,126 @@ class KVFP4DeviceTests(unittest.TestCase):
         print("GREEN: MX4 MSE synthetic eager/opaque/ACL only; model quality/performance UNVERIFIED", flush=True)
 
     @torch.inference_mode()
+    def test_mx4_hadamard_opaque_compile_replay(self):
+        from vllm_ascend.attention import kv_fp4_qdq as backend
+
+        self.addCleanup(torch._dynamo.reset)
+        expected_source = Path(__file__).resolve().parents[4] / "vllm_ascend/attention/kv_fp4_qdq.py"
+        self.assertEqual(Path(backend.__file__).resolve(), expected_source)
+        print(f"tiled_implementation={backend.__file__}", flush=True)
+        recipe = codec.FP4Recipe(32, "e8m0", scale_selection="floor")
+        shift_cpu = torch.tensor([codec.FP32_EXPONENT_SHIFT], dtype=torch.int32, device="cpu")
+        shift_npu = shift_cpu.to("npu", non_blocking=False)
+        h_cpu, ht_cpu = codec.build_signed_hadamard(128)
+        hadamard_cpu = (h_cpu, ht_cpu)
+        hadamard_npu = (h_cpu.to("npu", non_blocking=False), ht_cpu.to("npu", non_blocking=False))
+        torch.testing.assert_close(
+            (hadamard_npu[0] @ hadamard_npu[1]).cpu(), torch.eye(128, dtype=torch.float32), atol=1e-5, rtol=0
+        )
+
+        def function(x):
+            if x.device.type == "npu":
+                return backend._qdq_tiled(x, recipe, exponent_shift=shift_npu, hadamard=hadamard_npu)
+            return backend._qdq_tiled(x, recipe, exponent_shift=shift_cpu, hadamard=hadamard_cpu)
+
+        zero = torch.zeros((2, 4, 128), dtype=torch.bfloat16)
+        self.assert_outputs_equal(function(zero.npu()), zero, "hadamard zero")
+        invalid = torch.ones((2, 128), dtype=torch.bfloat16)
+        invalid[0, 0] = float("nan")
+        poisoned = codec.qdq_fp4_hadamard(invalid.npu(), recipe, hadamard_npu, exponent_shift=shift_npu).cpu()
+        self.assertFalse(torch.isfinite(poisoned[0]).all())
+        self.assertTrue(torch.isfinite(poisoned[1]).all())
+
+        opaque = make_opaque_qdq(function, "qdq_e8m0_floor_hadamard")
+        compilations = []
+        compile_backend = compiler_backend()
+
+        def counted_backend(graph, inputs):
+            calls = [str(node.target) for node in graph.graph.nodes if "kv_fp4_diagnostic" in str(node.target)]
+            self.assertEqual(len(calls), 1, "Expected one opaque QDQ call, not inlined codec arithmetic")
+            compilations.append(calls[0])
+            print(f"COMPILE mx4-floor-hadamard; opaque={calls[0]}; nodes={len(list(graph.graph.nodes))}", flush=True)
+            return compile_backend(graph, inputs)
+
+        compiled = torch.compile(opaque, backend=counted_backend, fullgraph=True, dynamic=True)
+        generator = torch.Generator().manual_seed(20261201)
+        factors = (1.0, 2.3, 0.0, -0.7)
+        for tokens, sliced in ((1, False), (33, True), (257, True)):
+            host = (torch.randn(tokens, 4, 128, generator=generator) + 1.5).bfloat16()
+            host[..., 0] *= 10.0
+            host[..., 64] *= 10.0
+            backing = torch.zeros((tokens, 3, 4, 128), dtype=host.dtype, device="npu") if sliced else None
+            device = backing[:, 1] if sliced else torch.empty_like(host, device="npu")
+            output = torch.empty_like(host, device="npu", memory_format=torch.contiguous_format)
+            label = (
+                f"mx4-floor-hadamard shape={tuple(host.shape)} stride={device.stride()} "
+                f"offset={device.storage_offset()}"
+            )
+            print(f"CASE {label}", flush=True)
+            device.zero_()
+            compiled(device, output)
+            self.assert_outputs_equal(output, torch.zeros_like(host), f"{label} cold zero")
+
+            for factor in factors:
+                changed = (host.float() * factor).to(host.dtype)
+                device.copy_(changed)
+                eager_npu = function(device)
+                compiled(device, output)
+                self.assert_outputs_equal(output, eager_npu, f"{label} compiled opaque vs eager factor={factor}")
+                cpu_ref = function(changed)
+                eager_cpu = eager_npu.detach().cpu()
+                self.assertTrue(torch.isfinite(eager_cpu).all())
+                if factor == 0.0:
+                    self.assert_outputs_equal(eager_cpu, cpu_ref, f"{label} eager vs cpu factor=0.0")
+                else:
+                    bit_diffs = int((eager_cpu.view(torch.int16) != cpu_ref.view(torch.int16)).sum())
+                    max_abs = float((eager_cpu.float() - cpu_ref.float()).abs().max())
+                    rel_l2 = float(
+                        torch.linalg.vector_norm(eager_cpu.float() - cpu_ref.float())
+                        / torch.linalg.vector_norm(cpu_ref.float())
+                    )
+                    print(
+                        f"OBSERVE {label} factor={factor} npu_vs_cpu_bit_diffs={bit_diffs}/{cpu_ref.numel()} "
+                        f"max_abs={max_abs:.6g} rel_l2={rel_l2:.6g}",
+                        flush=True,
+                    )
+                    self.assertLess(rel_l2, 1e-2, f"{label} eager vs cpu rel_l2={rel_l2}")
+                print(f"PASS {label} compiled opaque factor={factor}", flush=True)
+
+            self.assertTrue(compilations, "NPU compiler backend was not invoked")
+            for capture_factor in (0.0, 1.0):
+                device.copy_((host.float() * capture_factor).to(host.dtype))
+                torch.npu.synchronize()
+                stream = torch.npu.Stream()
+                stream.wait_stream(torch.npu.current_stream())
+                with torch.npu.stream(stream):
+                    for _ in range(3):
+                        compiled(device, output)
+                stream.synchronize()
+                compilation_count = len(compilations)
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph, stream=stream):
+                    compiled(device, output)
+                self.assertEqual(len(compilations), compilation_count, "Unexpected recompilation inside ACL capture")
+                for factor in factors:
+                    changed = (host.float() * factor).to(host.dtype)
+                    device.copy_(changed)
+                    torch.npu.synchronize()
+                    graph.replay()
+                    torch.npu.synchronize()
+                    eager_npu = function(device)
+                    phase = f"{label} opaque+ACL captured={capture_factor} replay={factor}"
+                    self.assert_outputs_equal(output, eager_npu, phase)
+                    print(f"PASS {phase}", flush=True)
+                del graph
+        del compiled
+        torch._dynamo.reset()
+        print(
+            "GREEN: MX4 floor+Hadamard synthetic eager/opaque/ACL only; model quality/performance UNVERIFIED",
+            flush=True,
+        )
+
+    @torch.inference_mode()
     def test_g32_b_opaque_compile_replay(self):
         self.check_opaque_qdq("bf16")
 
